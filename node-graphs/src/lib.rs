@@ -3,6 +3,7 @@ use std::{collections::{HashMap, HashSet}, fmt::Debug, sync::{Arc, Mutex, MutexG
 use anarchy::{Component, ComponentMeta, EntityID, Event, Query, Res, ResMut, Resource, World};
 use deltos::{DeltosEditor, editors::text::{OpenFile, save_target}, notify::NotifyLevel, sources::{TaskResult, is_conflict}, theme::Theme};
 use gearbox::{Plugin, anyhow::{self, Context}, glam::{Vec2, Vec4}, ui::{Activate, ComputedNode, ContextMenu, Display, EntityUiElements, Node, PositionType, Rect, SDFFont, Submit, UiBundle, UiFocus, UiInput, Val, px}};
+
 use uuid::Uuid;
 use winit::keyboard::{Key, NamedKey};
 
@@ -12,7 +13,7 @@ pub mod editor;
 pub mod tiles;
 
 /// Adds the systems that drag tiles, highlight hovered input and output dots, connect dots with
-/// wires, disconnect wires, pan graphs, add tiles from a graph's right click menu, delete tiles,
+/// wires drawn through anchors, disconnect wires, pan graphs, add tiles from a graph's right click menu, delete tiles,
 /// edit tile properties, and save edited graphs.  Graphs opened read only can't be changed.
 pub struct DeltosNodeGraphPlugin;
 impl Plugin for DeltosNodeGraphPlugin {
@@ -31,6 +32,7 @@ impl Plugin for DeltosNodeGraphPlugin {
             .on_render_update(delete_tiles)
             .on_render_update(delete_tile_from_menu)
             .on_render_update(edit_properties)
+            .on_render_update(choose_properties)
             .on_render_update(save_graphs)
             .on_render_update(draw_wires)
     }
@@ -50,6 +52,10 @@ pub trait SharedGraph: Debug + Send + Sync {
     /// Calls `NodeGraphTile::disconnect` on the output's tile.  Used by `connect_wires` to replace
     /// the wire of a full `WireRules::Single` end.
     fn disconnect(&self, output_tile: Uuid, output_button: Uuid, input_tile: Uuid, input_button: Uuid) -> anyhow::Result<()>;
+
+    /// Calls `NodeGraphTile::set_anchors` on the output's tile.  Used by `connect_wires` when a
+    /// wire is finished through anchors.
+    fn set_anchors(&self, output_tile: Uuid, output_button: Uuid, input_tile: Uuid, input_button: Uuid, anchors: Vec<Vec2>) -> anyhow::Result<()>;
 
     /// The wires out of every tile's outputs, drawn by `draw_wires`.
     fn wires(&self, theme: &Theme) -> Vec<WireNode>;
@@ -111,6 +117,15 @@ impl<Editor: NodeGraphEditor> SharedGraph for Mutex<Editor> {
             .find(|tile| tile.tile_id() == output_tile)
             .with_context(|| format!("No tile {output_tile} in the graph"))?
             .disconnect(output_button, input_tile, input_button)
+    }
+
+    fn set_anchors(&self, output_tile: Uuid, output_button: Uuid, input_tile: Uuid, input_button: Uuid, anchors: Vec<Vec2>) -> anyhow::Result<()> {
+        lock(self)
+            .tiles_mut()
+            .iter_mut()
+            .find(|tile| tile.tile_id() == output_tile)
+            .with_context(|| format!("No tile {output_tile} in the graph"))?
+            .set_anchors(output_button, input_tile, input_button, anchors)
     }
 
     fn wires(&self, theme: &Theme) -> Vec<WireNode> { editor::wire_nodes(&*lock(self), theme) }
@@ -240,9 +255,11 @@ pub struct IODot {
 /// * output_button: `IOButton::id` of the output the wire starts at.
 /// * input_tile: ID of the tile the wire ends on.
 /// * input_button: `IOButton::id` of the input the wire ends at.
+/// * anchors: Points the wire bends through, in the same logical pixels as tile positions,
+///   ordered from the output to the input.
 /// * color: Color of the wire, the output's color.
-/// * drawn: The ends the wire was last drawn between, in logical pixels from the graph's top
-///   left, `None` while either end isn't shown.
+/// * drawn: The points the wire was last drawn through, output first, in logical pixels from the
+///   graph's top left, `None` while either end isn't shown.
 /// * hovered: Whether the wire was last drawn hovered, which draws it wider.
 #[derive(Debug, Clone, Component)]
 pub struct WireNode {
@@ -250,8 +267,9 @@ pub struct WireNode {
     pub output_button: Uuid,
     pub input_tile: Uuid,
     pub input_button: Uuid,
+    pub anchors: Vec<Vec2>,
     pub color: Vec4,
-    pub drawn: Option<(Vec2, Vec2)>,
+    pub drawn: Option<Vec<Vec2>>,
     pub hovered: bool
 }
 
@@ -263,6 +281,40 @@ pub struct WireNode {
 /// * value: The property's value when the field was built, so an unchanged field isn't set.
 #[derive(Debug, Clone, Component)]
 pub struct PropertyField {
+    pub tile_id: Uuid,
+    pub name: String,
+    pub value: String
+}
+
+/// Marks the button of a property built with `editor::property_choice`, which opens its list.
+///
+/// Fields:
+/// * list: The `ChoiceList` the button opens.
+#[derive(Debug, Clone, Copy, Component)]
+pub struct ChoiceButton {
+    pub list: EntityID
+}
+
+/// The list of options of a property built with `editor::property_choice`, shown below its
+/// button while open.
+///
+/// Fields:
+/// * anchor: The `ChoiceButton` the list opens below.
+/// * open: Whether the list is shown.
+#[derive(Debug, Clone, Copy, Component)]
+pub struct ChoiceList {
+    pub anchor: EntityID,
+    pub open: bool
+}
+
+/// Marks an option in a `ChoiceList`.
+///
+/// Fields:
+/// * tile_id: ID of the tile the property is on.
+/// * name: Identifies the property to `NodeGraphTile::set_property`.
+/// * value: The value choosing the option sets.
+#[derive(Debug, Clone, Component)]
+pub struct ChoiceItem {
     pub tile_id: Uuid,
     pub name: String,
     pub value: String
@@ -310,12 +362,20 @@ pub struct GraphPan(pub Option<EntityID>);
 #[derive(Debug, Default, Resource)]
 pub struct NewTileMenu(pub Option<Vec2>);
 
-/// The dot a wire was started from, if any.
+/// The wire being drawn, if any.
 ///
 /// Fields:
-/// * 0: The clicked `IODot` node, `None` while no wire is being made.
+/// * start: The `IODot` node the wire was started from, `None` while no wire is being drawn.
+/// * anchors: Points clicked on the graph's background while drawing, in the same logical pixels
+///   as tile positions, ordered from `start` outward.
+/// * cancelled: Whether the wire was cancelled with a right click this frame, so the same click
+///   doesn't also disconnect a wire or open the new tile menu.
 #[derive(Debug, Default, Resource)]
-pub struct PendingWire(pub Option<EntityID>);
+pub struct PendingWire {
+    pub start: Option<EntityID>,
+    pub anchors: Vec<Vec2>,
+    pub cancelled: bool
+}
 
 /// Drags tiles around: pressing a tile picks it up, and it follows the pointer until let go.
 /// Dropping a tile that moved stores its new position with `NodeGraphTile::set_position`.
@@ -384,43 +444,127 @@ fn hover_rings(world: World, input: Res<UiInput>) {
 
 /// Connects dots with wires: clicking one dot starts a wire, and clicking a dot on the other
 /// side of a tile finishes it with `NodeGraphTile::connect`.  A full `WireRules::Single` end
-/// lets go of its wire to make room, and a full `WireRules::Capped` end refuses the new wire.  Clicking the same dot again or
-/// anywhere off a dot drops the wire.  While a wire is started, a preview of it follows the
-/// pointer, snapping to a dot that can finish it.
+/// lets go of its wire to make room, and a full `WireRules::Capped` end refuses the new wire.
+///
+/// While a wire is started, a preview of it follows the pointer, snapping to a dot that can
+/// finish it.  Clicking the graph's background anchors the wire there, so it bends through the
+/// spot, and right clicking off the tiles cancels it, as do clicking the same dot again and
+/// pressing anywhere else.  With no wire started, clicking near an anchor of a drawn wire splits
+/// it there: a new wire starts from the same output, following the drawn one up to that anchor.
 fn connect_wires(world: World, input: Res<UiInput>, editor: Res<DeltosEditor>, mut pending: ResMut<PendingWire>) {
-    // a press anywhere but a dot drops the started wire
+    pending.cancelled = false;
     let hovered_dot = input.hovered.filter(|id| has::<IODot>(&world, *id));
-    if input.pressed && hovered_dot.is_none() { pending.0 = None }
+    let background = input.hovered.filter(|id| has::<GraphRoot>(&world, *id));
+
+    // right clicking off the tiles cancels the started wire
+    if input.right_pressed && pending.start.is_some() && (input.hovered.is_none() || background.is_some()) {
+        *pending = PendingWire { cancelled: true, ..PendingWire::default() };
+    }
+
+    // a press on the started wire's background anchors it, a press anywhere else off a dot drops
+    // it, and with no wire started a press near an anchor splits that wire
+    if input.pressed && hovered_dot.is_none() {
+        match (pending.start, background) {
+            (Some(start), Some(root)) if root_of(&world, start) == Some(root) => {
+                if let Some(at) = graph_point(&world, &input, root) { pending.anchors.push(at) }
+            }
+            (Some(_), _) => *pending = PendingWire::default(),
+            (None, Some(root)) => {
+                if editable(&world, root) && let Some(split) = split_at_anchor(&world, &input, root) {
+                    *pending = split;
+                }
+            }
+            (None, None) => {}
+        }
+    }
 
     // clicking a dot starts a wire, or finishes the started one
     if let Some(clicked) = hovered_dot.filter(|id| input.activated(*id)) {
-        pending.0 = match pending.0 {
-            Some(start) if start == clicked => None,
-            Some(start) if finish_wire(&world, &editor.theme, start, clicked) => None,
-            _ => Some(clicked)
-        };
+        match pending.start {
+            Some(start) if start == clicked => *pending = PendingWire::default(),
+            Some(start) if finish_wire(&world, &editor.theme, start, clicked, &pending.anchors) => *pending = PendingWire::default(),
+            _ => *pending = PendingWire { start: Some(clicked), ..PendingWire::default() }
+        }
     }
 
-    draw_preview(&world, &input, pending.0, hovered_dot);
+    draw_preview(&world, &input, &pending, hovered_dot);
 }
 
-/// Connects the output and input of `a` and `b`, then redraws the wires of every view of their
-/// graph.  Returns false without connecting if they aren't an output and an input of one graph.
-/// Wires that already exist aren't connected again.  To keep both ends within their `WireRules`,
-/// a full `Single` end has its wire disconnected first, and a full `Capped` end refuses.
-fn finish_wire(world: &World, theme: &Theme, a: EntityID, b: EntityID) -> bool {
+/// The wire started by clicking near an anchor of a drawn wire in `root`: from the same output,
+/// through the drawn wire's anchors up to and including the clicked one.  `None` if no anchor is
+/// within `editor::ANCHOR_HIT_DISTANCE` of the pointer.
+fn split_at_anchor(world: &World, input: &UiInput, root: EntityID) -> Option<PendingWire> {
+    let at = graph_point(world, input, root)?;
+
+    // the closest anchor of the root's wires
+    let wires: Vec<WireNode> = Query::<&WireNode>::new(world)
+        .iter()
+        .filter(|(id, _)| world.hierarchy().parent(*id) == Some(root))
+        .map(|(_, wire)| wire.clone())
+        .collect();
+    let (_, wire, index) = wires
+        .iter()
+        .flat_map(|wire| wire.anchors
+            .iter()
+            .enumerate()
+            .map(move |(index, anchor)| (anchor.distance(at), wire, index)))
+        .filter(|(distance, ..)| *distance <= editor::ANCHOR_HIT_DISTANCE)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+
+    // start from the drawn wire's output dot in this view
+    let start = Query::<&IODot>::new(world)
+        .iter()
+        .find(|(id, dot)| dot.output && dot.tile_id == wire.output_tile && dot.button_id == wire.output_button
+            && root_of(world, *id) == Some(root))
+        .map(|(id, _)| id)?;
+    Some(PendingWire { start: Some(start), anchors: wire.anchors[..= index].to_vec(), cancelled: false })
+}
+
+/// Where the pointer is in the graph drawn by `root`, in the same logical pixels as tile
+/// positions, so without the graph's pan.
+fn graph_point(world: &World, input: &UiInput, root: EntityID) -> Option<Vec2> {
+    let (root_position, _) = computed_rect(world, root)?;
+    let GraphRoot { pan, .. } = component::<GraphRoot>(world, root)?;
+    Some((input.cursor - root_position) / scale(input) - pan)
+}
+
+/// Connects the output and input of `a` and `b`, through `anchors` clicked on the way from `a`,
+/// then redraws the wires of every view of their graph.  Returns false without connecting if they
+/// aren't an output and an input of one graph.  Wires that already exist aren't connected again,
+/// but take the new anchors if there are any.  To keep both ends within their `WireRules`, a full
+/// `Single` end has its wire disconnected first, and a full `Capped` end refuses.  A tile that
+/// doesn't keep anchors still gets the wire, unbent.
+fn finish_wire(world: &World, theme: &Theme, a: EntityID, b: EntityID, anchors: &[Vec2]) -> bool {
     let (Some(dot_a), Some(dot_b)) = (component::<IODot>(world, a), component::<IODot>(world, b)) else { return false };
     let Some(root) = root_of(world, a) else { return false };
     if dot_a.output == dot_b.output || root_of(world, b) != Some(root) { return false }
     let Some(GraphRoot { graph, .. }) = component::<GraphRoot>(world, root) else { return false };
     if !editable(world, root) { return true }
 
-    // skip wires that exist already
-    let (output, input) = if dot_a.output { (dot_a, dot_b) } else { (dot_b, dot_a) };
+    // anchors run from the output to the input
+    let started_at_output = dot_a.output;
+    let (output, input) = if started_at_output { (dot_a, dot_b) } else { (dot_b, dot_a) };
+    let mut anchors = anchors.to_vec();
+    if !started_at_output { anchors.reverse() }
+    let set_anchors = |anchors: Vec<Vec2>| {
+        if anchors.is_empty() { return }
+        if let Err(err) = graph.set_anchors(output.tile_id, output.button_id, input.tile_id, input.button_id, anchors) {
+            eprintln!("Couldn't anchor the wire from {} to {}: {err:#}", output.name, input.name);
+        }
+    };
+
+    // wires that exist already only take the new anchors
     let current = graph.wires(theme);
     let from_output = |wire: &&WireNode| wire.output_tile == output.tile_id && wire.output_button == output.button_id;
     let into_input = |wire: &&WireNode| wire.input_tile == input.tile_id && wire.input_button == input.button_id;
-    if current.iter().any(|wire| from_output(&wire) && into_input(&wire)) { return true }
+    if current.iter().any(|wire| from_output(&wire) && into_input(&wire)) {
+        if !anchors.is_empty() {
+            set_anchors(anchors);
+            respawn_wires(world, theme, &graph);
+            mark_dirty(world, root);
+        }
+        return true;
+    }
 
     // full single ends give up their wire, other full ends refuse the new one
     let ends: [(WireRules, Vec<&WireNode>); 2] = [
@@ -442,11 +586,14 @@ fn finish_wire(world: &World, theme: &Theme, a: EntityID, b: EntityID) -> bool {
         .iter()
         .try_for_each(|wire| graph.disconnect(wire.output_tile, wire.output_button, wire.input_tile, wire.input_button));
     let result = disconnected.and_then(|_| graph.connect(output.tile_id, output.button_id, input.tile_id, input.button_id));
-    if let Err(err) = result {
-        eprintln!("Failed to connect {} to {}: {err:#}", output.name, input.name);
+    match result {
+        Ok(()) => set_anchors(anchors),
+        Err(err) => {
+            eprintln!("Failed to connect {} to {}: {err:#}", output.name, input.name);
 
-        // the graph is unchanged if nothing was disconnected, otherwise its wires still need redrawing
-        if replaced.is_empty() { return true }
+            // the graph is unchanged if nothing was disconnected, otherwise its wires still need redrawing
+            if replaced.is_empty() { return true }
+        }
     }
 
     respawn_wires(world, theme, &graph);
@@ -455,9 +602,10 @@ fn finish_wire(world: &World, theme: &Theme, a: EntityID, b: EntityID) -> bool {
 }
 
 /// Disconnects the wire under the pointer when it is right clicked, which is also a two finger
-/// tap on most trackpads.  Wires are drawn behind the tiles, so clicks over a tile are left alone.
-fn disconnect_wires(world: World, input: Res<UiInput>, layout: Res<EntityUiElements>, editor: Res<DeltosEditor>) {
-    if !input.right_pressed { return }
+/// tap on most trackpads.  Wires are drawn behind the tiles, so clicks over a tile are left alone,
+/// and a right click that cancels the wire being drawn disconnects nothing.
+fn disconnect_wires(world: World, input: Res<UiInput>, layout: Res<EntityUiElements>, editor: Res<DeltosEditor>, pending: Res<PendingWire>) {
+    if !input.right_pressed || pending.start.is_some() || pending.cancelled { return }
     let Some(id) = wire_under_pointer(&world, &input, &layout) else { return };
     let Some(wire) = component::<WireNode>(&world, id) else { return };
     let Some(root) = world.hierarchy().parent(id) else { return };
@@ -487,12 +635,12 @@ fn wire_under_pointer(world: &World, input: &UiInput, layout: &EntityUiElements)
     let mut closest: Option<(f32, EntityID)> = None;
     for (id, wire) in wires {
         // only wires drawn in a graph shown under the pointer
-        let Some((start, end)) = wire.drawn else { continue };
+        let Some(path) = wire.drawn else { continue };
         let Some(root) = world.hierarchy().parent(id) else { continue };
         let Ok(Some(computed)) = world.handle(root).get::<&ComputedNode>() else { continue };
         if computed.pass != layout.pass || !computed.contains(input.cursor) { continue }
 
-        let distance = editor::wire_distance(start, end, (input.cursor - computed.position) / scale);
+        let distance = editor::wire_distance(&path, (input.cursor - computed.position) / scale);
         if distance <= editor::WIRE_HIT_DISTANCE && closest.is_none_or(|(best, _)| distance < best) {
             closest = Some((distance, id));
         }
@@ -534,18 +682,20 @@ fn pan_graphs(world: World, input: Res<UiInput>, mut pan: ResMut<GraphPan>) {
 }
 
 /// Adds tiles from a graph's right click menu.  The menu only opens over the graph's empty
-/// background, so right clicking a wire still disconnects it, and a chosen tile is added where
-/// the menu was opened.
+/// background while no wire is being drawn, so right clicking a wire still disconnects it and
+/// right clicking while drawing cancels the wire, and a chosen tile is added where the menu was
+/// opened.
 fn add_tiles(
     world: World,
     input: Res<UiInput>,
     layout: Res<EntityUiElements>,
     editor: Res<DeltosEditor>,
     activated: Event<Activate>,
+    pending: Res<PendingWire>,
     mut opened: ResMut<NewTileMenu>
 ) {
     // allow the menu only over the background of the hovered graph, away from its wires
-    let over_wire = wire_under_pointer(&world, &input, &layout).is_some();
+    let over_wire = wire_under_pointer(&world, &input, &layout).is_some() || pending.start.is_some() || pending.cancelled;
     let roots: Vec<EntityID> = Query::<&GraphRoot>::new(&world)
         .iter()
         .map(|(id, _)| id)
@@ -651,6 +801,84 @@ fn edit_properties(world: World, submitted: Event<Submit>, mut editor: ResMut<De
             Err(err) => editor.notify(NotifyLevel::Warning, format!("Couldn't set {}: {err:#}", field.name))
         }
         refresh_tile(&world, &editor.theme, &editor.font, &graph, field.tile_id);
+    }
+}
+
+/// Runs the lists of properties built with `editor::property_choice`: a property's button opens or
+/// closes its list, choosing an option sets it like a submitted property field, and pressing
+/// anywhere else closes the open lists.  Open lists are placed below their buttons, kept on
+/// screen.  Read only graphs don't change.
+fn choose_properties(world: World, input: Res<UiInput>, activated: Event<Activate>, mut editor: ResMut<DeltosEditor>) {
+    let lists: Vec<(EntityID, ChoiceList)> = Query::<&ChoiceList>::new(&world)
+        .iter()
+        .map(|(id, list)| (id, *list))
+        .collect();
+    let set_open = |list: EntityID, open: bool| {
+        if let Ok(Some(mut list)) = world.handle(list).get::<&mut ChoiceList>() { list.open = open }
+    };
+
+    // choosing an option of an open list sets it, then rebuilds the tile, which closes the list
+    let chosen = lists
+        .iter()
+        .filter(|(_, list)| list.open)
+        .flat_map(|(id, _)| world
+            .hierarchy()
+            .descendants(*id)
+            .collect::<Vec<_>>())
+        .find(|item| input.activated(*item))
+        .and_then(|item| Some((item, component::<ChoiceItem>(&world, item)?)));
+    if let Some((item, choice)) = chosen {
+        for (id, _) in &lists { set_open(*id, false) }
+        if let Some(root) = root_of(&world, item)
+            && let Some(GraphRoot { graph, .. }) = component::<GraphRoot>(&world, root)
+            && editable(&world, root) {
+            match graph.set_property(choice.tile_id, &choice.name, &choice.value) {
+                Ok(()) => mark_dirty(&world, root),
+                Err(err) => editor.notify(NotifyLevel::Warning, format!("Couldn't set {}: {err:#}", choice.name))
+            }
+            refresh_tile(&world, &editor.theme, &editor.font, &graph, choice.tile_id);
+        }
+        return;
+    }
+
+    // pressing outside an open list and its button closes it
+    let rect = |id: EntityID| computed_rect(&world, id);
+    if input.pressed {
+        let under_pointer = |id: EntityID| rect(id).is_some_and(|(position, size)| {
+            let offset = input.cursor - position;
+            offset.cmpge(Vec2::ZERO).all() && offset.cmple(size).all()
+        });
+        for (id, list) in &lists {
+            if list.open && !under_pointer(*id) && !under_pointer(list.anchor) { set_open(*id, false) }
+        }
+    }
+
+    // a button opens its list, closing the others, or closes it if it was open
+    for Activate { entity } in activated.read() {
+        let Some(ChoiceButton { list }) = component(&world, entity) else { continue };
+        let was_open = component::<ChoiceList>(&world, list).is_some_and(|list| list.open);
+        for (id, _) in &lists { set_open(*id, false) }
+        set_open(list, !was_open);
+    }
+
+    // show the open lists below their buttons, using last frame's sizes
+    let scale = scale(&input);
+    for (id, _) in &lists {
+        let Some(list) = component::<ChoiceList>(&world, *id) else { continue };
+        let at = rect(list.anchor).map(|(position, size)| {
+            let list_size = rect(*id).map_or(Vec2::ZERO, |(_, size)| size);
+            (position + Vec2::new(0.0, size.y))
+                .min(input.screen - list_size)
+                .max(Vec2::ZERO) / scale
+        });
+        let Ok(Some(mut node)) = world.handle(*id).get::<&mut Node>() else { continue };
+        set_shown(&mut node, list.open && at.is_some());
+        if let Some(at) = at.filter(|_| list.open) {
+            let edges = Rect::new_top_left(px(at.y), px(at.x));
+            if !matches!(node.style().position_type(), PositionType::Fixed(now) if *now == edges) {
+                node.style_mut().set_position_type(PositionType::Fixed(edges));
+            }
+        }
     }
 }
 
@@ -761,15 +989,16 @@ fn respawn_wires(world: &World, theme: &Theme, graph: &Arc<dyn SharedGraph>) {
     }
 }
 
-/// Draws the started wire from `pending` to the pointer, or to `hovered` if it can finish the
-/// wire, and hides the previews of other graphs.  The preview takes the output's color, or the
-/// started input's color until an output is hovered.
-fn draw_preview(world: &World, input: &UiInput, pending: Option<EntityID>, hovered: Option<EntityID>) {
+/// Draws the started wire from `pending`'s dot through its anchors to the pointer, or to `hovered`
+/// if it can finish the wire, and hides the previews of other graphs.  The preview takes the
+/// output's color, or the started input's color until an output is hovered.
+fn draw_preview(world: &World, input: &UiInput, pending: &PendingWire, hovered: Option<EntityID>) {
     let scale = scale(input);
-    let preview = pending.and_then(|start| {
+    let preview = pending.start.and_then(|start| {
         let dot = component::<IODot>(world, start)?;
         let root = root_of(world, start)?;
         let from = center_in(world, root, start, scale)?;
+        let GraphRoot { pan, .. } = component::<GraphRoot>(world, root)?;
 
         // snap to a hovered dot on the other side, otherwise follow the pointer
         let target = hovered
@@ -781,17 +1010,21 @@ fn draw_preview(world: &World, input: &UiInput, pending: Option<EntityID>, hover
             None => (input.cursor - computed_rect(world, root)?.0) / scale
         };
 
-        // wires run from the output to the input, in the output's color
+        // wires run from the output through the anchors to the input, in the output's color
         let color = if dot.output { dot.color } else { target.as_ref().map_or(dot.color, |(_, target)| target.color) };
-        let (start, end) = if dot.output { (from, to) } else { (to, from) };
-        Some((root, start, end, color))
+        let mut path: Vec<Vec2> = std::iter::once(from)
+            .chain(pending.anchors.iter().map(|anchor| *anchor + pan))
+            .chain(std::iter::once(to))
+            .collect();
+        if !dot.output { path.reverse() }
+        Some((root, path, color))
     });
 
     for (id, root) in children_with::<WirePreview>(world) {
         let Ok(Some(mut node)) = world.handle(id).get::<&mut Node>() else { continue };
-        match preview {
-            Some((preview_root, start, end, color)) if preview_root == root => {
-                editor::draw_wire(&mut node, start, end, color, editor::WIRE_THICKNESS);
+        match &preview {
+            Some((preview_root, path, color)) if *preview_root == root => {
+                editor::draw_wire(&mut node, path, *color, editor::WIRE_THICKNESS);
                 set_shown(&mut node, true);
             }
             _ => set_shown(&mut node, false)
@@ -799,8 +1032,9 @@ fn draw_preview(world: &World, input: &UiInput, pending: Option<EntityID>, hover
     }
 }
 
-/// Keeps every wire drawn between its output's and input's dots, so wires follow dragged tiles,
-/// and draws the wire under the pointer a little wider.  Wires whose dots aren't shown are hidden.
+/// Keeps every wire drawn from its output's dot through its anchors to its input's dot, so wires
+/// follow dragged tiles and panned graphs, and draws the wire under the pointer a little wider.
+/// Wires whose dots aren't shown are hidden.
 fn draw_wires(world: World, input: Res<UiInput>, layout: Res<EntityUiElements>) {
     let scale = scale(&input);
     let hovered = wire_under_pointer(&world, &input, &layout);
@@ -825,19 +1059,23 @@ fn draw_wires(world: World, input: Res<UiInput>, layout: Res<EntityUiElements>) 
         .collect();
     for (id, wire) in wires {
         let Some(root) = world.hierarchy().parent(id) else { continue };
+        let pan = component::<GraphRoot>(&world, root).map_or(Vec2::ZERO, |root| root.pan);
         let start = centers.get(&(root, wire.output_tile, wire.output_button, true));
         let end = centers.get(&(root, wire.input_tile, wire.input_button, false));
-        let ends = start.copied().zip(end.copied());
+        let path = start.zip(end).map(|(start, end)| std::iter::once(*start)
+            .chain(wire.anchors.iter().map(|anchor| *anchor + pan))
+            .chain(std::iter::once(*end))
+            .collect::<Vec<_>>());
         let is_hovered = hovered == Some(id);
-        if ends == wire.drawn && is_hovered == wire.hovered { continue }
+        if path == wire.drawn && is_hovered == wire.hovered { continue }
 
         if let Ok(Some(mut node)) = world.handle(id).get::<&mut Node>() {
             let thickness = if is_hovered { editor::WIRE_HOVER_THICKNESS } else { editor::WIRE_THICKNESS };
-            if let Some((start, end)) = ends { editor::draw_wire(&mut node, start, end, wire.color, thickness) }
-            set_shown(&mut node, ends.is_some());
+            if let Some(path) = &path { editor::draw_wire(&mut node, path, wire.color, thickness) }
+            set_shown(&mut node, path.is_some());
         }
         if let Ok(Some(mut wire)) = world.handle(id).get::<&mut WireNode>() {
-            wire.drawn = ends;
+            wire.drawn = path;
             wire.hovered = is_hovered;
         }
     }
@@ -992,6 +1230,15 @@ mod tests {
             self.size = value.parse()?;
             Ok(())
         }
+
+        fn set_anchors(&mut self, _output_button_id: Uuid, input_tile_id: Uuid, input_button_id: Uuid, anchors: Vec<Vec2>) -> anyhow::Result<()> {
+            self.wires
+                .iter_mut()
+                .find(|wire| **wire == Wire::new(input_tile_id, input_button_id))
+                .context("no such wire")?
+                .set_anchors(anchors);
+            Ok(())
+        }
     }
 
     /// A graph of `TestTile`s that saves as its tile count.
@@ -1125,6 +1372,53 @@ mod tests {
 
         assert_eq!(size_of(&graph, first), Some(1));
         assert_eq!(size_of(&graph, Uuid::new_v4()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn anchors_are_kept_on_the_wire_and_drawn_through() -> anyhow::Result<()> {
+        let theme = Theme::default();
+        let (graph, [first, middle, _]) = wired_graph()?;
+        let anchors = vec![Vec2::new(10.0, 20.0), Vec2::new(30.0, 40.0)];
+
+        graph.set_anchors(first, OUTPUT, middle, INPUT, anchors.clone())?;
+
+        let wire = graph
+            .wires(&theme)
+            .into_iter()
+            .find(|wire| wire.output_tile == first && wire.input_tile == middle)
+            .context("the wire is gone")?;
+        assert_eq!(wire.anchors, anchors);
+        assert!(graph.set_anchors(first, OUTPUT, first, INPUT, anchors).is_err(), "there's no such wire");
+        Ok(())
+    }
+
+    #[test]
+    fn wires_are_equal_whatever_their_anchors() {
+        let (tile, input) = (Uuid::new_v4(), Uuid::new_v4());
+
+        assert_eq!(Wire::with_anchors(tile, input, vec![Vec2::ONE]), Wire::new(tile, input));
+        assert_ne!(Wire::new(tile, input), Wire::new(tile, Uuid::new_v4()));
+    }
+
+    #[test]
+    fn tiles_refuse_anchors_by_default() -> anyhow::Result<()> {
+        /// A tile that only has the required parts of `NodeGraphTile`.
+        #[derive(Debug)]
+        struct PlainTile;
+        impl NodeGraphTile for PlainTile {
+            fn tile_id(&self) -> Uuid { Uuid::nil() }
+            fn title(&self) -> String { "Plain".into() }
+            fn color(&self, theme: &Theme) -> Vec4 { theme.orange }
+            fn position(&self) -> Vec2 { Vec2::ZERO }
+            fn set_position(&mut self, _position: Vec2) {}
+            fn connect(&mut self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<()> { Ok(()) }
+            fn disconnect(&mut self, _: Uuid, _: Uuid, _: Uuid) -> anyhow::Result<()> { Ok(()) }
+            fn inputs(&self, _theme: &Theme) -> Vec<IOButton> { Vec::new() }
+            fn outputs(&self, _theme: &Theme) -> Vec<(IOButton, Wires)> { Vec::new() }
+        }
+
+        assert!(PlainTile.set_anchors(OUTPUT, Uuid::new_v4(), INPUT, vec![Vec2::ONE]).is_err());
         Ok(())
     }
 

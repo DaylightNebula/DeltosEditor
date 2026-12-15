@@ -61,6 +61,16 @@ impl NodeGraphTile for TransformTile {
         Ok(())
     }
 
+    fn set_anchors(&mut self, output_button_id: Uuid, input_tile_id: Uuid, input_button_id: Uuid, anchors: Vec<Vec2>) -> anyhow::Result<()> {
+        anyhow::ensure!(output_button_id == TRANSFORM_OUTPUT, "No output with ID {output_button_id}");
+        self.wires
+            .iter_mut()
+            .find(|wire| **wire == Wire::new(input_tile_id, input_button_id))
+            .with_context(|| format!("Transform isn't connected to input {input_button_id}"))?
+            .set_anchors(anchors);
+        Ok(())
+    }
+
     fn inputs(&self, theme: &Theme) -> Vec<IOButton> {
         vec![
             IOButton::new(POSITION_INPUT, "Position", theme.blue, WireRules::Single),

@@ -71,6 +71,26 @@ pub trait NodeGraphTile: Debug + Send {
         let _ = value;
         anyhow::bail!("{} has no property {name}", self.title())
     }
+
+    /// Replaces the anchors of the wire from the output `output_button_id` to the input
+    /// `input_button_id` on `input_tile_id`.  Anchors are points the wire bends through, in the
+    /// same logical pixels as tile positions, ordered from the output to the input.  A tile that
+    /// keeps them gives them back on the `Wire`s from `outputs`.  Called after a wire drawn
+    /// through anchors is connected, or when a wire is drawn again through new anchors.
+    ///
+    /// # Errors
+    /// * The tile doesn't keep anchors, the default, so its wires stay unbent.
+    /// * There's no such wire.
+    fn set_anchors(
+        &mut self,
+        output_button_id: Uuid,
+        input_tile_id: Uuid,
+        input_button_id: Uuid,
+        anchors: Vec<Vec2>
+    ) -> anyhow::Result<()> {
+        let _ = (output_button_id, input_tile_id, input_button_id, anchors);
+        anyhow::bail!("{} doesn't keep wire anchors", self.title())
+    }
 }
 
 /// An input or output connection point on a tile.
@@ -115,29 +135,54 @@ impl IOButton {
 #[derive(Clone, Copy, Debug)]
 pub enum WireRules { Single, Multi, Capped(usize) }
 
-/// A single wire from an output to an input on another tile.
+/// A single wire from an output to an input on another tile.  Two wires are equal when they end
+/// at the same input, whatever their anchors, since an output has at most one wire to an input.
 ///
 /// Fields:
 /// * target_tile: ID of the tile the wire ends on.
 /// * target_input: ID of the input on `target_tile` the wire ends at.
-#[derive(CopyGetters, Clone, Copy, Debug, PartialEq, Eq)]
+/// * anchors: Points the wire bends through on its way, in the same logical pixels as tile
+///   positions, ordered from the output to the input.
+#[derive(CopyGetters, Getters, Clone, Debug)]
 pub struct Wire {
     #[getset(get_copy = "pub")]
     target_tile: Uuid,
     #[getset(get_copy = "pub")]
-    target_input: Uuid
+    target_input: Uuid,
+    #[getset(get = "pub")]
+    anchors: Vec<Vec2>
 }
 
 impl Wire {
-    /// Creates a wire to an input on another tile.
+    /// Creates a straight wire to an input on another tile.
     ///
     /// # Parameters
     /// * target_tile: ID of the tile the wire ends on.
     /// * target_input: ID of the input on `target_tile` the wire ends at.
     pub fn new(target_tile: Uuid, target_input: Uuid) -> Self {
-        Self { target_tile, target_input }
+        Self { target_tile, target_input, anchors: Vec::new() }
+    }
+
+    /// Creates a wire to an input on another tile that bends through `anchors`, ordered from the
+    /// output to the input.
+    pub fn with_anchors(target_tile: Uuid, target_input: Uuid, anchors: Vec<Vec2>) -> Self {
+        Self { target_tile, target_input, anchors }
+    }
+
+    /// Replaces the points the wire bends through, ordered from the output to the input.
+    pub fn set_anchors(&mut self, anchors: Vec<Vec2>) {
+        self.anchors = anchors;
     }
 }
+
+impl PartialEq for Wire {
+    /// Wires are equal when they end at the same input, see `Wire`.
+    fn eq(&self, other: &Self) -> bool {
+        self.target_tile == other.target_tile && self.target_input == other.target_input
+    }
+}
+
+impl Eq for Wire {}
 
 /// The wires out of one output, each drawn as a line to its target input.
 ///

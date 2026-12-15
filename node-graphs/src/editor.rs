@@ -4,7 +4,10 @@ use deltos::{editors::{FileEditor, text::OpenFile}, sources::{BoxFuture, Source}
 use gearbox::{anyhow, glam::{Vec2, Vec4}, ui::*};
 use uuid::Uuid;
 
-use crate::{DeleteTileItem, GraphRoot, HoverRing, IODot, NewTileItem, PropertyField, SharedGraph, TileNode, WireNode, WirePreview, set_top_left, tiles::{IOButton, NodeGraphTile}};
+use crate::{
+    ChoiceButton, ChoiceItem, ChoiceList, DeleteTileItem, GraphRoot, HoverRing, IODot, NewTileItem, PropertyField, SharedGraph, TileNode,
+    WireNode, WirePreview, set_top_left, tiles::{IOButton, NodeGraphTile}
+};
 
 const TITLE_SIZE: f32 = 18.0;
 const IO_SIZE: f32 = 14.0;
@@ -18,9 +21,13 @@ pub(crate) const WIRE_HOVER_THICKNESS: f32 = 4.5;
 const WIRE_SAMPLES: usize = 32;
 const WIRE_MIN_BEND: f32 = 40.0;
 pub(crate) const WIRE_HIT_DISTANCE: f32 = 6.0;
+pub(crate) const ANCHOR_HIT_DISTANCE: f32 = 10.0;
 const NEW_TILE_MENU_WIDTH: f32 = 180.0;
 const TILE_MENU_WIDTH: f32 = 140.0;
 const PROPERTY_FIELD_WIDTH: f32 = 90.0;
+
+/// Open choice lists draw over the tiles and wires, but under Gearbox's menus and tooltips.
+pub(crate) const CHOICE_LIST_Z: i32 = i32::MAX - 2;
 
 /// Implemented by anything that describes a node graph for a set of file types.  Wrapped in a
 /// `NodeGraphFileEditor` so the Deltos editor can open files with it.  Every opened file gets its
@@ -293,6 +300,51 @@ pub fn property_field(theme: &Theme, font: &Arc<SDFFont>, tile_id: Uuid, name: &
     .child(field)
 }
 
+/// Builds a property for a tile's `NodeGraphTile::body` that is chosen from a list: its name then
+/// a button showing its value, which opens a list of `options` below it.  Choosing an option
+/// passes it to `NodeGraphTile::set_property` on the tile with `tile_id`, the same as submitting
+/// a `property_field`, and the tile is rebuilt.
+///
+/// # Parameters
+/// * theme: Colors of the name.
+/// * font: Font of the name.
+/// * tile_id: ID of the tile the property is on, `NodeGraphTile::tile_id`.
+/// * name: Identifies the property to `set_property` and labels the button.
+/// * value: The property's current value, shown on the button.
+/// * options: Every value the property can be set to, in the order they are listed.
+pub fn property_choice(theme: &Theme, font: &Arc<SDFFont>, tile_id: Uuid, name: &str, value: &str, options: &[String]) -> UiBundle {
+    let (button_id, list_id) = (anarchy::next_entity_id(), anarchy::next_entity_id());
+    let label = UiBundle::new(Node::new())
+        .text(Text::new(font.clone(), name, theme.bg_8, IO_SIZE));
+
+    // the list, hidden and placed below the button by `choose_properties`.  It is a fixed node so
+    // the tile doesn't cut it off
+    let items = options
+        .iter()
+        .map(|option| themed::menu_item(option.clone()).with(ChoiceItem { tile_id, name: name.to_string(), value: option.clone() }));
+    let list = themed::frame(Some(PROPERTY_FIELD_WIDTH))
+        .style(|node| node
+            .fixed(Rect::new_top_left(px(0.0), px(0.0)))
+            .z_index(CHOICE_LIST_Z)
+            .display(Display::None))
+        .with_id(list_id)
+        .with(ChoiceList { anchor: button_id, open: false })
+        .children(items);
+    let button = themed::button(value)
+        .style(|node| node.width(px(PROPERTY_FIELD_WIDTH)))
+        .with_id(button_id)
+        .with(ChoiceButton { list: list_id });
+
+    UiBundle::new(
+        Node::row()
+            .justify(JustifyContent::SpaceBetween)
+            .align(AlignItems::Center)
+            .gap(px(12.0))
+    )
+    .child(label)
+    .child(UiBundle::new(Node::new().shrink(0.0)).child(button).child(list))
+}
+
 /// Builds an input row (dot then name) or, when `output` is set, an output row (name then dot).
 /// The dot can be hovered and clicked to make wires.
 fn io_row(theme: &Theme, font: &Arc<SDFFont>, tile_id: Uuid, io: &IOButton, output: bool) -> UiBundle {
@@ -322,6 +374,7 @@ pub(crate) fn wire_nodes<Editor: NodeGraphEditor>(editor: &Editor, theme: &Theme
                 output_button: output.id(),
                 input_tile: wire.target_tile(),
                 input_button: wire.target_input(),
+                anchors: wire.anchors().clone(),
                 color: output.color(),
                 drawn: None,
                 hovered: false
@@ -384,20 +437,23 @@ fn ring_bundle() -> UiBundle {
     .with(HoverRing)
 }
 
-/// Draws a wire `thickness` logical pixels wide into `node` from `start` to `end`, in logical
-/// pixels from the graph's top left.
+/// Draws a wire `thickness` logical pixels wide into `node` along `path`: from its first point,
+/// the output, through any anchors, to its last point, the input, all in logical pixels from the
+/// graph's top left.
 ///
-/// The wire is a cubic curve that leaves the output and enters the input horizontally.  Nodes
-/// can only fill shapes, so the curve is sampled and offset to both sides into a thin closed
-/// outline, and `node` is moved and sized to just cover it.
-pub(crate) fn draw_wire(node: &mut Node, start: Vec2, end: Vec2, color: Vec4, thickness: f32) {
-    let points = wire_points(start, end);
+/// Each piece of the wire is a cubic curve that runs horizontally through its ends.  Nodes can
+/// only fill shapes, so the curve is sampled and offset to both sides into a thin closed outline,
+/// and `node` is moved and sized to just cover it.
+pub(crate) fn draw_wire(node: &mut Node, path: &[Vec2], color: Vec4, thickness: f32) {
+    let points = wire_points(path);
+    if points.is_empty() { return }
 
     // offset every sample half the wire's width to each side
     let half = thickness / 2.0;
+    let last = points.len() - 1;
     let normals: Vec<Vec2> = (0..points.len())
         .map(|i| {
-            let direction = points[(i + 1).min(WIRE_SAMPLES)] - points[i.saturating_sub(1)];
+            let direction = points[(i + 1).min(last)] - points[i.saturating_sub(1)];
             direction
                 .normalize_or_zero()
                 .perp() * half
@@ -441,10 +497,10 @@ pub(crate) fn draw_wire(node: &mut Node, start: Vec2, end: Vec2, color: Vec4, th
         .set_background(Background::Shape(outline, color));
 }
 
-/// How far `point` is from the middle of the wire from `start` to `end`, all in logical pixels
-/// from the graph's top left.  Used to find the wire under the pointer.
-pub(crate) fn wire_distance(start: Vec2, end: Vec2, point: Vec2) -> f32 {
-    wire_points(start, end)
+/// How far `point` is from the middle of the wire along `path`, all in logical pixels from the
+/// graph's top left.  Used to find the wire under the pointer.
+pub(crate) fn wire_distance(path: &[Vec2], point: Vec2) -> f32 {
+    wire_points(path)
         .windows(2)
         .map(|segment| {
             // distance to the closest point on this straight piece of the wire
@@ -455,14 +511,21 @@ pub(crate) fn wire_distance(start: Vec2, end: Vec2, point: Vec2) -> f32 {
         .fold(f32::INFINITY, f32::min)
 }
 
-/// Samples along the wire from `start` to `end`: a cubic curve that leaves the output and enters
-/// the input horizontally, bending more the further apart they are.
-fn wire_points(start: Vec2, end: Vec2) -> Vec<Vec2> {
-    let bend = ((end.x - start.x).abs() / 2.0).max(WIRE_MIN_BEND);
-    let (control_a, control_b) = (start + Vec2::new(bend, 0.0), end - Vec2::new(bend, 0.0));
-    (0..=WIRE_SAMPLES)
-        .map(|i| cubic(start, control_a, control_b, end, i as f32 / WIRE_SAMPLES as f32))
-        .collect()
+/// Samples along the wire through every point of `path`: between each pair of points, a cubic
+/// curve that leaves the first and enters the second horizontally, bending more the further
+/// apart they are.
+fn wire_points(path: &[Vec2]) -> Vec<Vec2> {
+    let mut points = Vec::with_capacity(path.len() * WIRE_SAMPLES + 1);
+    for (index, pair) in path.windows(2).enumerate() {
+        let (start, end) = (pair[0], pair[1]);
+        let bend = ((end.x - start.x).abs() / 2.0).max(WIRE_MIN_BEND);
+        let (control_a, control_b) = (start + Vec2::new(bend, 0.0), end - Vec2::new(bend, 0.0));
+
+        // every piece after the first starts where the last one ended
+        let first = if index == 0 { 0 } else { 1 };
+        points.extend((first..=WIRE_SAMPLES).map(|i| cubic(start, control_a, control_b, end, i as f32 / WIRE_SAMPLES as f32)));
+    }
+    points
 }
 
 /// Continues `builder`, which is at `points[0]`, smoothly through the rest of `points`: each
@@ -496,17 +559,39 @@ mod tests {
     #[test]
     fn wire_distance_is_zero_on_the_wire() {
         let (start, end) = (Vec2::new(0.0, 0.0), Vec2::new(200.0, 100.0));
-        assert!(wire_distance(start, end, start) < 0.01);
-        assert!(wire_distance(start, end, end) < 0.01);
-        assert!(wire_distance(start, end, (start + end) / 2.0) < 0.01, "the curve is symmetric about its middle");
-        assert!(wire_distance(start, end, Vec2::new(0.0, 100.0)) > 20.0);
+        let path = [start, end];
+        assert!(wire_distance(&path, start) < 0.01);
+        assert!(wire_distance(&path, end) < 0.01);
+        assert!(wire_distance(&path, (start + end) / 2.0) < 0.01, "the curve is symmetric about its middle");
+        assert!(wire_distance(&path, Vec2::new(0.0, 100.0)) > 20.0);
+    }
+
+    #[test]
+    fn anchored_wires_pass_through_every_anchor() {
+        let path = [Vec2::new(0.0, 0.0), Vec2::new(100.0, 300.0), Vec2::new(-50.0, 120.0), Vec2::new(400.0, 50.0)];
+
+        let points = wire_points(&path);
+
+        assert_eq!(points.len(), 3 * WIRE_SAMPLES + 1, "pieces share their joining points");
+        assert_eq!(points.first(), Some(&path[0]));
+        assert_eq!(points.last(), Some(&path[3]));
+        for anchor in &path[1..3] {
+            assert!(wire_distance(&path, *anchor) < 0.01, "{anchor} isn't on the wire");
+        }
+        assert!(wire_distance(&[path[0], path[3]], path[1]) > 50.0, "anchors bend the wire away from the straight one");
+    }
+
+    #[test]
+    fn paths_of_one_point_draw_nothing() {
+        assert!(wire_points(&[Vec2::ONE]).is_empty());
+        assert!(wire_points(&[]).is_empty());
     }
 
     #[test]
     fn wire_node_covers_both_ends() {
         let (start, end) = (Vec2::new(100.0, 50.0), Vec2::new(300.0, 200.0));
         let mut node = Node::new();
-        draw_wire(&mut node, start, end, Vec4::ONE, WIRE_THICKNESS);
+        draw_wire(&mut node, &[start, end], Vec4::ONE, WIRE_THICKNESS);
 
         // the node's box holds both ends: flat caps along x, half the wire's width above and below
         let PositionType::Absolute(edges) = node.style().position_type() else { panic!("wire isn't absolute") };
