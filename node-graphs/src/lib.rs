@@ -1,7 +1,7 @@
 use std::{collections::{HashMap, HashSet}, fmt::Debug, sync::{Arc, Mutex, MutexGuard, PoisonError}};
 
 use anarchy::{Component, ComponentMeta, EntityID, Event, Query, Res, ResMut, Resource, World};
-use deltos::{DeltosEditor, editors::text::{OpenFile, save_target}, notify::NotifyLevel, sources::{TaskResult, is_conflict}, theme::Theme};
+use deltos::{DeltosEditor, editors::text::OpenFile, notify::NotifyLevel, sources::{Source, TaskResult, is_conflict}, theme::Theme};
 use gearbox::{Plugin, anyhow::{self, Context}, glam::{Vec2, Vec4}, ui::{Activate, ComputedNode, ContextMenu, Display, EntityUiElements, Node, PositionType, Rect, SDFFont, Submit, UiBundle, UiFocus, UiInput, Val, px}};
 
 use uuid::Uuid;
@@ -1162,6 +1162,15 @@ fn set_shown(node: &mut Node, shown: bool) {
     if *node.style().display() != display {
         node.style_mut().set_display(display);
     }
+}
+
+fn save_target(editor: &DeltosEditor, file: &OpenFile) -> anyhow::Result<Option<Arc<dyn Source>>> {
+    if !file.dirty || file.read_only { return Ok(None) }
+    let source = editor.sources
+        .get(&file.source)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Couldn't save {}: its source is gone", file.path.display()))?;
+    Ok((!source.read_only()).then_some(source))
 }
 
 #[cfg(test)]
