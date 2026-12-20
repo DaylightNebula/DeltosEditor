@@ -128,7 +128,7 @@ impl <Editor: NodeGraphEditor> FileEditor for NodeGraphFileEditor<Editor> {
                 Err(err) => return UiBundle::new(Node::new().padding(Rect::single(px(12.0))))
                     .text(Text::new(font, format!("Couldn't open {}: {err:#}", path.display()), theme.red, 14.0))
             };
-            let file = OpenFile { source: source.id(), path, dirty: false, read_only, version };
+            let file = OpenFile { source: source.id(), path, dirty: false, read_only, version, crlf: false };
             graph_bundle(&theme, &font, editor, file)
         })
     }

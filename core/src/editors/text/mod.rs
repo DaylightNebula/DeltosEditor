@@ -20,6 +20,8 @@ pub use tokenizer::*;
 /// * read_only: Whether the file opened read only, so it is never saved.
 /// * version: Version of the file in its source when it was loaded or last saved, if the
 ///   source tracks versions.  Saves only write over this version.
+/// * crlf: Whether the file had `\r\n` line endings.  Its text is edited with `\n` endings and
+///   saved with `\r\n` again.
 #[derive(Debug, Clone, Component)]
 pub struct OpenFile {
     pub source: Uuid,
@@ -27,6 +29,7 @@ pub struct OpenFile {
     pub dirty: bool,
     pub read_only: bool,
     pub version: Option<String>,
+    pub crlf: bool,
 }
 
 /// Plugin to initialize a simple text editor into the Deltos editor.
@@ -58,6 +61,9 @@ impl SimpleTextDeltosEditor {
         let mut input = TextInput::new(&text).multiline();
         input.disabled = file.read_only;
 
+        let mut text_comp = Text::new(font, "", theme.bg_8, 14.0);
+        text_comp.set_line_numbers(true);
+
         UiBundle::new(
             Node::new()
                 .grow(1.0)
@@ -68,7 +74,7 @@ impl SimpleTextDeltosEditor {
                 .background(theme.bg_0)
                 .border(1.5, theme.bg_4)
         )
-        .text(Text::new(font, "", theme.bg_8, 14.0))
+        .text(text_comp)
         .spans(Self::gen_highlight_spans(&text, theme))
         .with(input)
         .with(file)
@@ -101,7 +107,11 @@ impl FileEditor for SimpleTextDeltosEditor {
         Box::pin(async move {
             match source.read_file_text_versioned(path.clone()).await {
                 Ok((text, version)) => {
-                    let file = OpenFile { source: source.id(), path, dirty: false, read_only, version };
+                    // edit with `\n` endings, since a `\r` would show as a space at each line's end
+                    let crlf = text.contains("\r\n");
+                    let text = text.replace("\r\n", "\n");
+
+                    let file = OpenFile { source: source.id(), path, dirty: false, read_only, version, crlf };
                     Self::text_area(&theme, font, text, file)
                 }
                 Err(err) => UiBundle::new(Node::new().padding(Rect::single(px(12.0))))
@@ -152,10 +162,12 @@ fn save_files(editor: Res<DeltosEditor>, input: Res<UiInput>, mut files: Query<(
             .ok_or_else(|| anyhow::anyhow!("Couldn't save {}: its source is gone", file.path.display()))
             else { continue };
 
-        // write the text, then mark the file saved if it wasn't edited while writing
+        // write the text with the file's own line endings, then mark the file saved if it wasn't
+        // edited while writing
         let (path, text, version) = (file.path.clone(), field.text.clone(), file.version.clone());
+        let saved = if file.crlf { text.replace('\n', "\r\n") } else { text.clone() };
         editor.tasks.spawn(Box::pin(async move {
-            let result = source.write_file_text_if(path.clone(), text.clone(), version).await;
+            let result = source.write_file_text_if(path.clone(), saved, version).await;
             let apply: TaskResult = Box::new(move |world: &World, editor: &mut DeltosEditor| match result {
                 Ok(version) => {
                     let unchanged = world.handle(entity)
